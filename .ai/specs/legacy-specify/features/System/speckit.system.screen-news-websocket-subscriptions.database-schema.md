@@ -29,8 +29,8 @@ unsubscribe, disconnect, logout, or session expiry.
 
 Missing row defaults not subscribed. New managed rows initialize to `no` unless subscribe was
 explicitly requested; defaults for other categories must not enable anything. Existing NULL or
-unknown values never imply opt-in. Invalid/noncanonical values and duplicate rows are explicit
-validation errors, logged without stored values/personal data, not silently successful off states.
+unknown values never imply opt-in: anything other than exact `yes` reads as off. Duplicate rows are
+integrity errors, logged without stored values/personal data, not silently successful off states.
 Lookup failure is an error: delivery fails closed and menu reads return no fabricated `no`.
 No ENUM/boolean conversion or separate subscription table is part of the active target.
 This one opt-in covers scheduled-screening created/updated/deleted news on all the user's clients.
@@ -89,7 +89,7 @@ deviceid never authorizes reads/writes of `news_settings`; those use the authent
 **Admin-list access**: authorization of the facade and upstream servlet is out of scope
 (user-directed, 2026-10-04). The list is dalogin in-memory state; there is no DB query for active users,
 and it is never exposed to iOS. The lookup is fresh per event, with re-lookup on reconnect;
-no delivery for missing, invalid, conflicting or stale mappings or on lookup outage/denial/malformed response.
+no delivery for missing, invalid, conflicting or stale mappings or on lookup outage/denial/unparsable response.
 Same-device user switch discards old identity and resolves the new session's account/preference.
 Disconnect removes transient registration, not settings. Reuse existing active-session metadata:
 **no new persistent client table or deviceid column/FK in news_settings** is required.
@@ -313,18 +313,18 @@ unsubscribe operation). Future category defaults must never opt in, and unrelate
 omitted from these INSERTs and from their UPDATE arms. Zero affected rows for a repeated same-value
 write is not failure; validate the state and commit.
 
-### Read/menu/delivery gate (validate text, do not test row existence)
+### Read/menu/delivery gate (compare exact text, do not test row existence)
 
 ```sql
 SELECT `newsScreening` FROM `login_`.`news_settings` WHERE `logins_id` = ?;
 ```
 
 Successful read mapping: zero rows => enabled false (missing preference, no implicit write);
-one row with byte-exact `yes` => enabled true; one row with byte-exact `no` => enabled false.
-NULL/unknown/noncanonical text or multiple rows => explicit validation/integrity error, no
+one row with byte-exact `yes` => enabled true; one row with anything else (`no`, NULL, unknown or
+noncanonical text) => enabled false. Multiple rows => integrity error (the read throws), no
 successful enabled boolean. SQL/connection failure => error, never fabricated off. Menu shows
 error/retry; gate suppresses delivery and logs only an error category. Do not use `EXISTS`,
-`COALESCE`, or a permissive collation comparison to conceal invalid state as a successful read.
+`COALESCE`, or a permissive collation comparison: only the byte-exact text `yes` means on.
 
 - Same connection/transaction for each write sequence; release the account lock on commit or
   rollback. All subscription writers take the same parent-row lock, serializing subscribe versus
@@ -385,7 +385,7 @@ error/retry; gate suppresses delivery and logs only an error category. Do not us
   ambiguous commit recovery, all three events on every eligible client, and lifecycle policy.
   Identity cases also cover unique member + yes delivered without a socket session credential,
   no active match denied, blank metadata, conflicting users, stale mapping, logout/expiry/removal/replacement,
-  same-device user switch, reconnect freshness, session API outage/denial/malformed response,
+  same-device user switch, reconnect freshness, session API outage/denial/unparsable response,
   missing/non-unique account resolution, and no admin-list exposure to iOS.
   No runtime tests or live schema checks ran here.
 - Rollback planning must preserve the shared row and every preference if rollout is reverted;

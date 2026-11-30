@@ -2,7 +2,7 @@
 
 Design-time examples for plan §3–§4 and tasks T00–T09. The corresponding implementation was completed and accepted for T00–T10/T12 on 2026-10-09; actual module sources are authoritative rather than verbatim copies of these illustrative snippets.
 
-The final implementation validates literal JSON booleans without coercion, distinguishes a missing settings row from a stored NULL, and builds outbound WebSocket JSON from the deserialized Kafka event rather than parsing the Base64 Java-serialization transport as JSON. `eventType` on mbook's entity is JPA-transient, not Java-transient; no event/category SQL column was added. The diagnostic Quarkus entry point is named and socket retries are cancellable and generation-guarded.
+The final implementation binds the PUT body to a typed record whose only check is a missing `enabled`, reads a missing settings row, NULL and any value other than the exact text `yes` as off, and builds outbound WebSocket JSON from the deserialized Kafka event rather than parsing the Base64 Java-serialization transport as JSON. `eventType` on mbook's entity is JPA-transient, not Java-transient; no event/category SQL column was added. The diagnostic Quarkus entry point is named and socket retries are cancellable and generation-guarded.
 
 The standalone RC is `k8infra/mysql_8/screen_news_standalone_rc.sql`, based on the confirmed login dump and the user-accepted older `mysql_8/book.sql` supplement. Three backend compiles and isolated MySQL import/insertion acceptance passed; iOS validation is static-only. See the tasks file's execution acceptance for hashes and evidence. Historical "no execution now" language below describes the original documentation stage, not the subsequent authorized implementation.
 
@@ -603,12 +603,8 @@ public class NewsSettingsController {
         try {
             Logins l = accountService.getUser(user);
             if (l.getId() == 0) return error(404, "user_not_found");
-            String v = newsSettingsService.getNewsScreening(l.getId()).orElse("no");
-            return switch (v) {
-                case "yes" -> Response.ok(new ScreenNews(true)).build();
-                case "no"  -> Response.ok(new ScreenNews(false)).build();
-                default    -> error(500, "invalid_news_setting");
-            };
+            // A missing row, NULL and any value other than the exact text yes read as off.
+            return Response.ok(new ScreenNews(newsSettingsService.isScreenNewsEnabled(l.getId()))).build();
         } catch (RuntimeException e) {
             return error(500, "db_error");
         }
@@ -643,17 +639,11 @@ import com.jeet.db.DAO;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
-import java.util.Optional;
-
 @ApplicationScoped
 public class NewsSettingsService {
 
     @Inject
     DAO dao;
-
-    public Optional<String> getNewsScreening(int loginsId) {
-        return dao.getNewsScreening(loginsId);
-    }
 
     public void upsertNewsScreening(Logins user, boolean enabled) {
         dao.upsertNewsScreening(user, enabled);
@@ -867,7 +857,7 @@ private void callNewsSettingsAndRespond(
 }
 ```
 
-The raw PUT body—including malformed or empty input—is forwarded for **mbook** to validate. Do not reconstruct it, coerce `enabled`, or extract identity from it.
+The raw PUT body—including malformed or empty input—is forwarded for **mbook** to bind; mbook's only check is a missing `enabled`. Do not reconstruct it, coerce `enabled`, or extract identity from it.
 
 ### `servlets/responsemap/AdminResponses.java` — addition only
 
@@ -956,7 +946,7 @@ public class ActiveSessionResolver {
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
     private final ObjectMapper mapper = new ObjectMapper();
 
-    /** deviceId -> distinct users; throws on any failure. */
+    /** deviceId -> distinct users; throws on HTTP or I/O failure, and rows without a device or user are skipped. */
     public Map<String, Set<String>> deviceToUsers() throws IOException, InterruptedException {
         HttpRequest req = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(2)).GET().build();
         HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
@@ -1013,7 +1003,7 @@ private void deliverScreenNews(String raw) throws JsonProcessingException {
 
 private String enrich(String raw) throws JsonProcessingException {
     ObjectNode n = (ObjectNode) mapper.readTree(raw);        // wrap in try/catch in real code
-    if (!n.hasNonNull("eventType")) n.put("eventType", "created");
+    // eventType is already present: mbooks always sets it and the column is NOT NULL.
     n.put("category", "screening");
     return n.toString();
 }

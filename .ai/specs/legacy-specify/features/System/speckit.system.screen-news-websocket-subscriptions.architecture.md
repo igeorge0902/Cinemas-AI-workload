@@ -68,7 +68,7 @@ flowchart LR
     subgraph MBOOK["mbook-quarkus - account data and NewsSettings; not dalogin active-session source"]
         PREFAPI["NewsSettingsController [planned]<br/>GET/PUT /mbook-1/rest/news-settings/screen<br/>{enabled: bool}"]
         SUBSVC["Screen-news subscription service<br/>[proposed]"]
-        NS[("login_.news_settings [existing shared table]<br/>owner NOT NULL + UNIQUE [approved required, not deployed]<br/>at most one row per account; every row owned<br/>newsScreening: exact yes = on, no = off [decided]<br/>missing row = off; invalid value = error<br/>future category columns preserved")]
+        NS[("login_.news_settings [existing shared table]<br/>owner NOT NULL + UNIQUE [approved required, not deployed]<br/>at most one row per account; every row owned<br/>newsScreening: exact yes = on, no = off [decided]<br/>missing row = off; NULL or any other value = off<br/>future category columns preserved")]
         LISTENER["KafkaMoviesListener<br/>[existing consumer]"]
         DISPATCH["Screen-news dispatcher<br/>[proposed, replaces broadcast-to-all]"]
         GATE{"Eligibility gate [proposed]<br/>fresh active-list membership of deviceid?<br/>exactly one authenticated user and logins.id?<br/>newsScreening exactly yes?<br/>no match = no delivery; error/invalid/conflict = no delivery + log"}
@@ -117,7 +117,7 @@ Key rules shown above:
   simple-web-api active-session list holds authenticated users, so a supplied deviceid that matches
   entries resolving to exactly one authenticated user identifies that user; map it to one valid
   `logins.id`. No separate WebSocket caller-session binding or socket session credential is required.
-  No match => no delivery. Lookup outage/denial, malformed response, invalid record (blank
+  No match => no delivery. Lookup outage/denial, unparsable response, invalid record (blank
   user/deviceId), conflicting users, or missing/non-unique account => no delivery with explicit
   logging. No arbitrary match or stale-cache authorization.
   Admin session metadata stays server-side; no list returned to iOS, no unchecked browser/admin
@@ -149,8 +149,9 @@ Key rules shown above:
   this column to `yes`; unsubscribe ensures/sets `no` and retains the row and unrelated columns,
   idempotently. Missing row defaults off; new managed rows default to `no` unless subscribing.
   Future category defaults must not enable anything; this feature adds no other categories (FR-014).
-  NULL/unknown/noncanonical values and duplicates fail validation and the delivery gate; log
-  error categories without disclosing data and return a menu error, not a silent off/success.
+  NULL, unknown and noncanonical values never opt in: the delivery gate suppresses delivery and the
+  settings read returns `enabled:false`. Duplicate rows fail the gate and the read; log error
+  categories without disclosing data and return a menu error, not a silent off/success.
   Lookup failures likewise are errors, never fabricated `no`. Owner `logins_id NOT NULL` +
   `UNIQUE (logins_id)` are **USER-APPROVED REQUIRED target**, not deployed: at most one row per
   account, every settings row owned. They create no rows for missing users; no blanket backfill.
@@ -201,14 +202,14 @@ sequenceDiagram
         L->>A: GET with user, token2, TIME_ from session
         A->>S: Read preference for session user
         S->>DB: Read newsScreening for session user
-        alt Lookup succeeds with canonical value or missing row
-            DB-->>S: Exact yes, exact no, or missing row
-            S-->>A: Enabled = exact yes, no or missing row = false
+        alt Lookup succeeds
+            DB-->>S: Any stored value, NULL or missing row
+            S-->>A: Enabled = exact yes; anything else = false
             A-->>L: 200 {enabled}
             L-->>C: 200 {enabled}
             C-->>M: Current server state
             M->>M: Show server state and enable control
-        else Lookup or value/integrity validation fails
+        else Lookup fails (database error or duplicate rows)
             DB-->>S: Error, not fabricated no
             S-->>A: Error, no enabled boolean
             A-->>C: Error
@@ -235,7 +236,7 @@ sequenceDiagram
     else Active handler
         L->>A: PUT {enabled} with user, token2, TIME_ from existing attributes
         A->>S: Save requested state for session user
-        Note over A,S: Require valid session and canonical input<br/>Existing invalid/duplicate data needs explicit review, not silent repair
+        Note over A,S: Require valid session and an enabled value<br/>Existing invalid/duplicate data needs explicit review, not silent repair
         alt Subscribe
             S->>DB: Ensure shared row and set only newsScreening to yes
         else Unsubscribe

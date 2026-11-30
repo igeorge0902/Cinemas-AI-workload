@@ -155,7 +155,7 @@ File: `mbook-quarkus/src/main/java/com/jeet/broadcasting/ActiveSessionResolver.j
 Steps:
 - Config key `active-sessions.url`, default `http://simple-service-webapp:8080/simple-service-webapp/webapi/myresource/admin`. Add it to `application.properties`.
 - `Map<String, Set<String>> deviceUsers()` makes one GET with a 2 s timeout and parses the top-level JSON array using the keys `deviceId` and `user`.
-- On a non-200 response, timeout or parse error, it throws `IllegalStateException`.
+- On a non-200 response, timeout or unparsable JSON, it throws `IllegalStateException`. Rows without a nonblank `deviceId` and `user` are skipped.
 
 Done when: there is no DB access and no caching between calls.
 
@@ -171,7 +171,7 @@ Steps:
 - Add `sendToDevice(String deviceId, String msg)` and `registeredDevices()`.
 - Keep `broadcastMessage` for the `KafkaListener` user notifications. It iterates all sessions.
 - Recipient lookups use `AccountService.getUser` and `NewsSettingsService` (from T00/T02), not `DAO` directly.
-- In `KafkaMoviesListener`, replace `WebSocketServer.broadcastMessage(record.value())` with the plan §4 algorithm. The outgoing JSON is the record plus `eventType` (default `created`) and `"category":"screening"`.
+- In `KafkaMoviesListener`, replace `WebSocketServer.broadcastMessage(record.value())` with the plan §4 algorithm. The outgoing JSON is the record plus `eventType` and `"category":"screening"`.
 
 Done when:
 - An unsubscribed, unknown or ambiguous device receives nothing.
@@ -261,3 +261,70 @@ T-preflight snapshots precede each file's first change in T00–T09; recording t
 - T10 after T00–T09: RC generation → static matching against final T02/T07 models/DAO writes → isolated full import/insertion validation. All SQL execution waits until edits are complete.
 - T12 after final edits, successful T10 compiles and Database Engineer's SQL acceptance evidence; fixes loop through RC regeneration/static matching/fresh-target retest when impacted.
 - T11 after T10, T12 approval and separate runtime approval.
+
+## News Events follow-on — proposed tasks, not started
+
+HTTP-only work, separate from the completed WebSocket scope above. The implementation example owns detailed contract behavior; these tasks capture dependencies and measurable completion. Nothing here authorizes code, database changes, tests or deployment.
+
+### R-preflight — Code backup and before-dump
+
+Follow plan §10 steps 1–2: back up every existing Java (and Swift) file in scope to session `files/originals/<repo-relative-path>.txt`, then create `k8infra/mysql_8/Dump<YYYYMMDD>-news-events-before.sql`. No application file is edited and no database change is made before both exist.
+
+Done when: every existing file in scope has a checksum-verified backup, new files are marked `new`, and the before-dump passes the §10 file checks with its sha256 recorded.
+
+### R0 — Contract and prerequisites
+
+- The example §§2 and 5 are authoritative for the four operations on four client-facing paths, six literal `AddMovie` keys, event types, HTTP/NDJSON shapes, ordering, identity, lookup, read/delete and stream behavior.
+- Preserve the existing legacy, identity/trust and WebSocket boundaries. Keep timestamp model/persistence alignment, duplicate-settings-owner checks, deployed mbooks URL/timeouts, and ID nonreuse while retained messages refer to old rows as explicit assumptions. Do not invent auth/database rules or event lifecycle management.
+
+Done when: a document-only comparison confirms that all three News Events artifacts agree on routes, six keys, three event types and message/time semantics; no implementation is claimed.
+
+### R1 — News Events summary and read status (mbook and dalogin)
+
+- Append each received event and unread state for exact-`yes` subscribers using the existing transaction boundary and duplicate-owner assumption. Keep every event (including late, out-of-order and repeated delivery); live delivery follows commit. Store `unread`/`read` states and preserve the legacy `/news/{user}` response shape.
+- Implement summary, mark-read and message-delete as defined in example §2. All state queries/mutations use the session-derived user. Message deletion removes only that user's state, never the shared event.
+
+Done when: omitting `includeRead` or sending `false` returns only the user's unread summaries; `true` also includes their read summaries, still ordered by `eventId`. Mark-read counts only requested events that changed from unread to read; repeating the request yields zero. Delete returns the documented empty `204` only after a successful transaction and leaves the shared event intact; empty and absent/unowned IDs follow §2.
+
+### R2 — Screening details lookup and mbook orchestration (mbooks and mbook)
+
+- Add the mbooks lookup using its existing controller/service/DAO and manual session lifecycle; resolve `Screen.movie` and map DTOs before closing the session.
+- mbook materializes one ordered user-scoped event list before network I/O, then makes one blocking lookup at most for distinct `screeningDatesId` values from `created`/`updated` events. Preserve the snapshot and event order; a `deleted` event never receives `movieDetails`. Lookup failures remain failures.
+- Keep the REST Client base URL and connect/read timeouts deployment-configured. No transaction or session spans the network wait.
+
+Done when: N owned events produce N details in `eventId` order; an empty/all-deleted lookup set makes zero calls; otherwise exactly one call carries the distinct eligible IDs. Shared screening IDs do not merge event records.
+
+### R3 — AdminServlet NDJSON stream (dalogin)
+
+- Add the four operations to the existing AdminServlet dispatcher and session/activation path; retain its method handling and `ServiceClient`/`org.json` boundary.
+- Validate the completed upstream response before streaming UTF-8 NDJSON. Follow example §5 for detail framing, `complete`/`error` terminals and failure behavior; preserve legacy status handling.
+
+Done when: four operations route over four paths, successful responses have one detail line per upstream detail and exactly one final `complete`, and malformed or incomplete responses are never reported as successful.
+
+### R4 — iOS transport and presentation contracts
+
+- Follow the banner → summary → type-filtered list → event flow and the requested ViewModel/DataManager split. Seed one ordered in-memory list from snapshots; merge details by `eventId`. Type/event navigation makes no new details request.
+- Fetch the full list with `includeRead=true`, independently of the unread banner. Stream whole NDJSON lines; preserve the specified terminal/error handling. Cancel on whole-flow close or retry and ignore stale callbacks after replacement, logout or deletion.
+- Mark all using the current summary's unread event IDs; opening an event marks only its ID. Update local read state only after success. On successful message deletion, remove only that ID from local state and ignore late callbacks. DELETE 204 uses status-only handling.
+- The whole summary panel is capped at 25% of the menu window, shrinks to content and scrolls type rows under a visible header when constrained. Keep live toasts independent.
+
+Done when: one banner tap produces one details request for its original IDs; selecting another type or opening an event produces none; in the §2 fixture, Added contains 41 and 44, Updated contains 43, Deleted contains 42, and opening one event marks only its `eventId`. At window heights 852 and 393 points, the panel cap is respectively 213 and 98.25 points; content below the cap is not stretched to fill it.
+
+### Event maintenance
+
+Out of scope: no retention, truncation or lifecycle task. User deletion removes only that user's message state; shared event history remains append-only.
+
+### R5 — Documentation checks
+
+- For this documentation-only stage, check JSON/NDJSON examples, route/key consistency, event identity/time, lookup eligibility/count and diff boundaries. Do not run builds, tests, services or SQL.
+- Compilation and database dumps belong to the implementation: R-preflight and R6.
+
+Done when: document checks and remaining assumptions are reported without claiming implementation or runtime verification.
+
+### R6 — Compile verification and after-dump (after R1–R4)
+
+Follow plan §10 steps 4–6. Compile only: `./mvnw -q -DskipTests compile` in each changed module among `mbook-quarkus`, `mbooks-quarkus` and `dalogin-quarkus`, and the SwiftCinemas MCP `build_verify` (`preflight`, then `build`; never `test`). After every build passes and the approved DDL is applied, create `k8infra/mysql_8/Dump<YYYYMMDD>-news-events-after.sql`. All other testing is manual and run by the user.
+
+Done when: every changed module and the iOS app compile, the after-dump passes the §10 file checks with its sha256 recorded, and the result is reported as compiled, not runtime-tested.
+
+Dependencies: R-preflight precedes every code or database change. R0 precedes R1–R4; R1's event projection is a prerequisite for R2 and R4; R2 precedes R3; R3 precedes end-to-end R4; R5 follows the documentation updates; R6 follows R1–R4. The independent mbooks lookup can proceed alongside R1 once R0 fixes the shared contract.

@@ -69,16 +69,16 @@ Headers: user, token2, TIME_, X-Token, Ciphertext, Cookie: XSRF-TOKEN=...
 | Case | Status | Body |
 |---|---|---|
 | GET, row `yes` | 200 | `{"enabled":true}` |
-| GET, row `no` or missing row | 200 | `{"enabled":false}` |
-| GET, row value not `yes`/`no` | 500 | `{"error":"invalid_news_setting"}` |
+| GET, row `no`, NULL, any other value, or missing row | 200 | `{"enabled":false}` |
 | PUT valid | 200 | `{"enabled":<bool written>}` |
-| PUT body missing `enabled` or not a boolean | 400 | `{"error":"invalid_body"}` |
+| PUT body missing `enabled` | 400 | `{"error":"invalid_body"}` |
 | `user` header unknown in `logins` | 404 | `{"error":"user_not_found"}` |
 | Filter mismatch (Ciphertext ≠ token2, XSRF) | 403 | existing filter body |
 | DB error | 500 | `{"error":"db_error"}` |
 
 - PUT upserts by `logins_id`. It writes only `newsScreening` (`yes`/`no`), keeps the existing row id, and commits before responding.
 - Body fields `user`, `loginId` and `deviceId` are ignored.
+- PUT binds the body to a typed record. A missing `enabled` is the only check mbook adds; malformed JSON gets the framework's plain 400.
 
 Note: mbook filters use `UriInfo.getPath()`, which includes `rest/`. D4's regex accepts both forms. The existing `user/` and `device/` patterns are left unchanged.
 
@@ -90,7 +90,7 @@ Note: mbook filters use `UriInfo.getPath()`, which includes `rest/`. D4's regex 
 
 ### 3.4 Event
 
-`AddMovie.eventType` (String) is added in both mbook and mbooks. A null `eventType` on consume means `created`. The topic `ios-movies-notifications2` is unchanged.
+`AddMovie.eventType` (String) is added in both mbook and mbooks. mbooks always sets it. The column is NOT NULL, so a record without one fails in `saveNewEvent` and is never delivered. The topic `ios-movies-notifications2` is unchanged.
 
 ## 4. Delivery algorithm (mbook `KafkaMoviesListener`)
 
@@ -156,3 +156,47 @@ T11 includes no working/live migration or RC restore; any rollout needs distinct
 | MySQL DDL commits implicitly; dump schema directives can target the wrong DB | Disposable isolated import only; no transaction rollback dry-run claim, no restore over working/live schemas. Reverse DDL is intermediate rollout reference, not an RC dependency. |
 | Full dual-schema source coverage or a safe isolated SQL harness is not yet evidenced | User confirmation resolves working-dump identity and event presence, not exhaustive coverage. Preserve the exact `login_`/`book` split and reconcile the separate canonical `book.sql` evidence with the confirmed source; an isolated harness remains required for SQL acceptance. |
 | The T00 refactor changes a response (e.g. `profilePicture` missing when set, or appearing as `null` when unset; a lost `User`/`Device` header) | T10 diff review against the preservation list. T11 RestAssured login→admin smoke covers `/user/` through dalogin; `profilePicture` is checked manually. |
+
+## 9. Proposed News Events follow-on — not started
+
+This HTTP feature is separate from the WebSocket subscription work in §§1–8. It remains proposed and does not authorize implementation, tests, database changes or deployment. The implementation example owns detailed contracts; the linked task file sequences the work.
+
+### User experience and flow
+
+The signed-in menu shows unread messages in a banner. Tapping it opens the summary and starts one details request for the original unread IDs. Summary types lead to filtered lists and individual events. All views share one in-memory list. The whole summary panel is capped at 25% of the menu window height and shrinks to fit its content. See the [iOS example](speckit.system.news-events.implementation-example.md#6-ios-summary-first-details-as-they-arrive) for the flow; read/delete contracts are in example §2 and stream framing in §5.
+
+### Contracts and stream
+
+The banner requests `GET /login/admin/news-events/summary` for unread messages. The full history uses the same GET with `?includeRead=true` to include messages the signed-in user has already read. Neither request marks a message as read. See the [HTTP contracts](speckit.system.news-events.implementation-example.md#2-http-contracts) for payloads and validation, and §5 of that example for stream framing. Preserve existing headers, legacy statuses, WebSocket subscriptions and live toasts.
+
+### AdminServlet routing
+
+Route the four operations through the existing AdminServlet dispatcher and session/activation flow; do not create a second router. The implementation example defines their paths and behavior.
+
+### Event maintenance
+
+No retention, truncation or other event lifecycle management is part of this feature. User deletion removes only that user's message state; shared event history remains append-only.
+
+### Decisions and verification
+
+**Acceptance:** one banner tap produces one details POST for all original unread event IDs; selecting a type or opening an event makes no additional details request. The summary panel never exceeds one quarter of the menu window height and fits smaller content without unnecessary blank height.
+
+Cross-client dependencies: the literal event fields and HTTP/NDJSON shapes must agree across mbooks, mbook, dalogin and iOS. Preserve legacy `/news/{user}`, existing headers/status handling, and the independent WebSocket/live-toast flow. Operational assumptions, including timestamp persistence, duplicate-owner checks, ID nonreuse where retained messages reference old rows, and deployed mbooks URL/timeouts, remain documented in the implementation example. No new schema, auth, telemetry or runtime contract is decided here.
+
+This authoring change is documentation-only. It does not execute SQL, build, test, start services or deploy. The implementation procedure is in §10 and runs only when the user starts the implementation.
+
+## 10. News Events implementation procedure
+
+This procedure applies to the §9 implementation (tasks R-preflight and R1–R6). It does not itself authorize starting that work, applying the `login_.events` DDL, deploying, committing or pushing. The example's DDL still needs the separate migration decision for a populated `events` table. For the News Events, this procedure replaces §7's static-only iOS review and isolated SQL harness, which belong to the completed WebSocket gate; the §6 working rules still apply.
+
+1. **Back up the code.** Before the first edit, deletion or rename of each existing Java file in scope (mbook, mbooks, dalogin), copy its complete current on-disk content verbatim to session `files/originals/<repo-relative-path>.txt`, as §6 already requires. The backend and iOS modules are separate nested repositories that the root repository does not track, and their uncommitted work is not in their HEAD, so these copies are the rollback source. Back up each existing Swift file in scope the same way. Mark new files `new`. Confirm each copy is byte-identical (checksum compare). Never overwrite a backup; back up any file that enters scope later before touching it.
+2. **Dump the database before.** Run a read-only `mysqldump` of the working database the services use to `k8infra/mysql_8/Dump<YYYYMMDD>-news-events-before.sql`, with the connection from `k8infra/README-k8s-local.md` §4a and these options: `--databases login_ book --routines --triggers --events --single-transaction --set-gtid-purged=OFF`. Check that the file is non-empty, contains both `CREATE DATABASE` lines and ends with `-- Dump completed`, then record its sha256. Never overwrite an existing dump, including `Dump20260524.sql`. Keep credentials out of the file name, record and logs. The dump holds user data: do not commit or share it without approval.
+3. **Apply the changes.** Edit in dependency order R1 → R2 → R3 → R4, staging large replacements in session `files/*.txt` and applying them with view/edit, with no commands between edits (§6). Apply the approved DDL to the working database only under the authorization and migration decision above.
+4. **Verify compilation only.** After all edits:
+   - Java: `./mvnw -q -DskipTests compile` in each changed module among `mbook-quarkus`, `mbooks-quarkus` and `dalogin-quarkus`.
+   - Swift: the SwiftCinemas MCP `build_verify` tool, `preflight` and then `build`. Never `test`.
+   - Fix failures the change caused and rerun the affected build. Report any other failure without fixing it.
+5. **Dump the database after.** Once edits and the approved DDL are applied and every build passes, repeat step 2 to `k8infra/mysql_8/Dump<YYYYMMDD>-news-events-after.sql`, before manual testing starts, so the dump holds the final schema without test rows.
+6. **Test manually.** Nothing else is automated: no Java or Swift tests, no RestAssured smoke test and no isolated SQL import harness. The user runs the manual checks against the running app using the §9 acceptance and the R4 done-when. Report the result as compiled, not runtime-tested.
+
+Rollback: restore changed files from their `.txt` backups. Restoring the before-dump overwrites working data and needs explicit approval. Record the backup list, dump paths with sha256 and build results in the execution record.
